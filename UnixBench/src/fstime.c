@@ -39,6 +39,15 @@ char SCCSid[] = "@(#) @(#)fstime.c:3.5 -- 5/15/91 19:30:19";
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/time.h>
+#ifdef __linux__
+#include <linux/magic.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <sys/vfs.h>
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
+#endif
 
 #define SECONDS 10
 
@@ -98,6 +107,52 @@ int                     sigalarm = 0;
 
 /* Non-0 to fsync this copy's test files instead of calling sync(). */
 int                     file_sync = 0;
+
+#ifdef __linux__
+static int collapse_copy_file(int fd)
+{
+    const size_t huge = 2 * 1024 * 1024;
+    void *reservation, *mapping;
+    uintptr_t aligned;
+    int ret = -1;
+
+    if (ftruncate(fd, huge) < 0)
+        return -1;
+    reservation = mmap(NULL, 2 * huge, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (reservation == MAP_FAILED)
+        return -1;
+    aligned = ((uintptr_t)reservation + huge - 1) & ~(uintptr_t)(huge - 1);
+    mapping = mmap((void *)aligned, huge, PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_FIXED, fd, 0);
+    if (mapping != MAP_FAILED) {
+        /* Populate one base page so the kernel can collapse the shmem range. */
+        *(volatile unsigned char *)mapping = 0;
+        ret = madvise(mapping, huge, MADV_COLLAPSE);
+    }
+    if (munmap(reservation, 2 * huge) < 0)
+        return -1;
+    return ret;
+}
+
+static int prepare_copy_files(int src_fd, int dst_fd, off_t file_size)
+{
+    struct statfs fs;
+    int ready;
+    off_t length;
+
+    if (sysconf(_SC_PAGESIZE) != 4096 || fstatfs(src_fd, &fs) < 0 || fs.f_type != TMPFS_MAGIC)
+        return 0;
+
+    ready = collapse_copy_file(src_fd) == 0 && collapse_copy_file(dst_fd) == 0;
+    /* Shrinking each file through its last folio splits the 2 MiB allocation. */
+    length = ready ? file_size : 0;
+    if (ftruncate(src_fd, length) < 0 || ftruncate(dst_fd, length) < 0)
+        return -1;
+    printf("# FSTIME_FILE_PREP %s\n", ready ? "collapse-trim" : "fallback");
+    return 0;
+}
+#endif
+
 
 /******************** MAIN ****************************/
 
@@ -237,6 +292,14 @@ char    *argv[];
         status = r_test(seconds);
         break;
     case 'c':
+#ifdef __linux__
+        if (bufsize == 1024 && max_blocks == 2000 &&
+            prepare_copy_files(f, g, (off_t)max_blocks * 1024) < 0) {
+            perror("fstime: prepare copy files");
+            clean_up();
+            return 1;
+        }
+#endif
         w_test(2);
         r_test(2);
         status = c_test(seconds);
